@@ -19,7 +19,7 @@
 3. ✅ 宝塔面板 (BT Panel) / Linux 特殊虚拟主机运行 —— 提供 `script/run_bt.sh` 脚本，无需配置环境
 4. ✅ 多账号支持 —— 支持配置无限个账号并发签到（使用 `|` 分隔），各账号随机浏览器指纹，并发执行
 5. ✅ 多通道通知 —— 支持 PushPlus、WXPusher、钉钉、邮件等多种通知方式
-6. ✅ 代理 IP 池 —— 支持配置 HTTP 代理，防止因 IP 封锁导致的签到失败
+6. ✅ 验证码破解 —— 自建打码服务为主链路，失败自动降级本地 `ddddocr` + OpenCV
 7. ✅ 智能截图 —— 签到成功/失败自动截图并压缩上传，不仅有图有真相，还节省流量
 
 ## 食用方法
@@ -85,11 +85,16 @@ cp .env.example .env
 | `TIMEOUT` | 请求超时时间（毫秒） | `30000` |
 | `CHECKIN_MAX_RETRIES` | 签到失败最大重试次数 | `2` |
 
-#### 🌐 代理 IP（可选）
+#### 🧩 验证码破解服务（可选）
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `PROXY_API_URL` | 代理 IP 接口地址 | 不填则不使用代理 |
+| `CAPTCHA_API_URL` | 自建打码服务地址 | 不填则仅用本地 CV 方案 |
+| `CAPTCHA_API_TOKEN` | 打码服务访问令牌（请求头 `X-API-Token`） | 空 |
+| `CAPTCHA_USE_YOLO_API` | 设为 `0` 强制禁用远程打码、仅本地降级 | `1` |
+| `CAPTCHA_ARCHIVE` | 设为 `0` 关闭验证码样本归档（`logs/captcha_archive/`） | `1` |
+
+> 本机部署后为国内网络直连雨云，已移除全部代理相关逻辑（原 `PROXY_API_URL` 与免费代理抓取不再存在），也停用了 2captcha 付费打码。
 
 #### 📸 截图与压缩（可选）
 
@@ -192,47 +197,28 @@ pip install -r requirements.txt
 bash /www/wwwroot/Rainyun-Qiandao/script/run_bt.sh
 ```
 
-## 代理IP配置（可选）
+## 验证码破解（可选）
 
-如果需要每个账号使用不同的代理IP，可以配置 `PROXY_API_URL` 环境变量。
-
-> 由于签到任务时间比较长（大概需要三到五分钟），但免费代理的时效很短，所以如果要配置代理IP，建议购买按量付费的时间较长的代理IP，十几块钱就有一千个了，可以用很久了
+腾讯点选验证码由自建打码服务破解，调用失败或超时自动降级到本地 `ddddocr` + OpenCV 方案，无需额外配置即可运行。
 
 ### 配置方式
 
 在 `.env` 文件中添加：
 
 ```bash
-# 代理IP接口地址（不填则不使用代理）
-PROXY_API_URL=http://your-proxy-api.com/get?token=xxx
-```
-
-### 支持的接口返回格式
-
-程序支持多种常见的代理接口返回格式：
-
-```
-# 格式1：纯文本
-192.168.1.1:8080
-
-# 格式2：JSON
-{"ip": "192.168.1.1", "port": 8080}
-
-# 格式3：JSON（proxy字段）
-{"proxy": "192.168.1.1:8080"}
-
-# 格式4：嵌套JSON
-{"code": 0, "data": {"ip": "192.168.1.1", "port": 8080}}
-
-# 格式5：带协议前缀
-http://192.168.1.1:8080
+# 自建打码服务地址（留空则只用本地 CV 方案）
+CAPTCHA_API_URL=http://127.0.0.1:8080/api/tcaptcha/icon_click/solve
+# 服务访问令牌，请求头 X-API-Token
+CAPTCHA_API_TOKEN=your_token
+# 设为 0 可强制禁用远程打码（回滚开关）
+CAPTCHA_USE_YOLO_API=1
 ```
 
 ### 工作流程
 
-1. 每个账号签到前，会单独请求一次代理接口获取新的代理IP
-2. 获取代理后会自动验证连通性
-3. 如果代理获取失败或验证不通过，会使用本地IP继续签到（降级策略）
+1. 每轮验证码优先请求远程打码服务，携带 `X-API-Token` 鉴权
+2. 远程调用失败、超时或返回不可用时，自动降级到本地 CV 方案
+3. 本地方案仍失败则重新拉取验证码重试（最多 `max_retries` 轮）
 
 
 ## 其他注意事项
@@ -254,8 +240,8 @@ Rainyun-Qiandao/
 ├── rainyun/                   # 功能模块包
 │   ├── config.py              # 配置、日志、时区、进程管理
 │   ├── notifications.py       # 通知渠道（PushPlus/WXPusher/钉钉/邮件）
-│   ├── browser.py             # 浏览器初始化、指纹脚本、代理IP
-│   ├── captcha.py             # 验证码破解（OCR/腾讯滑块/2captcha）
+│   ├── browser.py             # 浏览器初始化、指纹脚本
+│   ├── captcha/               # 验证码破解（本地 CV + 自建打码服务）
 │   ├── report.py              # 签到报告生成、截图处理
 │   ├── account.py             # 账号解析、Cookie管理
 │   └── checkin.py             # 签到核心逻辑、多账号并发、定时调度

@@ -8,27 +8,23 @@
     python script/verify_solve_by_aid.py [--count 3]
 """
 import argparse
-import subprocess
+import os
 
 import requests
 
-API = "https://cococaptcha.duckdns.org/yolo"
+API = os.getenv("CAPTCHA_API_BASE", "http://127.0.0.1:8080/api/tcaptcha/icon_click")
 TCAPTCHA_BASE = "https://turing.captcha.qcloud.com"
 
 
 def get_token():
-    """从服务器 keys.json 读取第一个有效的 tcaptcha 卡密。"""
-    cmd = (
-        "/opt/geetest/venv/bin/python -c "
-        "\"import json; d=json.load(open('/opt/geetest/server_auth/keys.json')); "
-        "print(next(k['key'] for k in d['keys'] "
-        "if k.get('service')=='tcaptcha' and k.get('enabled', True)))\""
+    """从本机平台 shared/keys.json 读取第一个有效的 tcaptcha 卡密。"""
+    import json
+    with open("/opt/captcha-platform/shared/keys.json", encoding="utf-8") as f:
+        data = json.load(f)
+    return next(
+        k["key"] for k in data["keys"]
+        if k.get("enabled", True) and k["key"].startswith("tc_")
     )
-    out = subprocess.check_output(
-        ["ssh", "-o", "ConnectTimeout=15", "huasuanyun", cmd],
-        text=True,
-    )
-    return out.strip()
 
 
 def abs_url(url):

@@ -69,8 +69,8 @@ def main():
         f'./venv/bin/python captcha_api_server.py > api.log 2>&1 < /dev/null &); '
         f'sleep 3; tail -3 api.log"')
 
-    print("\n完成。检查: curl -s https://cococaptcha.duckdns.org/yolo/health")
-    print("GitHub Secrets 需配置: CAPTCHA_API_URL=https://cococaptcha.duckdns.org/yolo/solve, "
+    print("\n完成。检查: curl -s http://127.0.0.1:8080/api/tcaptcha/icon_click/health")
+    print("GitHub Secrets 需配置: CAPTCHA_API_URL=http://127.0.0.1:8080/api/tcaptcha/icon_click/solve, "
           "CAPTCHA_API_TOKEN=$(cat 服务器 api_token.txt)")
 
 

@@ -41,6 +41,9 @@ captcha_samples/**/*.tmp
 # ===== 本地记忆（不入库） =====
 memory/
 
+# ===== 本机部署辅助脚本（不入库） =====
+.dev/
+
 # ===== 项目本地文档（不入库） =====
 AGENTS.md
 CLAUDE.md

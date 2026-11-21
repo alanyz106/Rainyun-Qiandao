@@ -69,28 +69,23 @@ class CaptchaFactory:
         :param captcha_type: "tencent" | "twocaptcha"
         """
         from rainyun.captcha._tencent import TencentCaptchaProvider
-        from rainyun.captcha._twocaptcha import TwoCaptchaProvider
 
         if captcha_type == "tencent":
             return TencentCaptchaProvider()
-        if captcha_type == "twocaptcha":
-            return TwoCaptchaProvider()
+        # 2captcha 方案已停用（本机不再需要付费打码服务）
+        # from rainyun.captcha._twocaptcha import TwoCaptchaProvider
+        # if captcha_type == "twocaptcha":
+        #     return TwoCaptchaProvider()
         raise ValueError(f"Unknown captcha type: {captcha_type}")
 
 
 def get_captcha_provider():
-    """根据环境变量自动选择验证码破解方案。
+    """返回验证码破解方案（远程 YOLO API 优先，本地 CV 降级）。
 
-    - 配置了 TWOCAPTCHA_API_KEY → 本地优先(CV) + 2captcha 备用
-    - 未配置 → 纯本地 CV 方案
+    迁移到本机后已停用 2captcha 付费备用方案：本机为国内网络环境，
+    直接使用自建打码服务（CAPTCHA_API_URL / CAPTCHA_API_TOKEN），
+    未配置或调用失败时由 TencentCaptchaProvider 内部降级到本地 CV。
     """
     from rainyun.captcha._tencent import TencentCaptchaProvider
-    from rainyun.captcha._twocaptcha import TwoCaptchaProvider
 
-    twocaptcha_key = os.getenv("TWOCAPTCHA_API_KEY", "").strip()
-    if twocaptcha_key:
-        return CompositeCaptchaProvider(
-            TencentCaptchaProvider(max_retries=5),
-            TwoCaptchaProvider(),
-        )
     return TencentCaptchaProvider(max_retries=5)

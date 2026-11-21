@@ -562,6 +562,8 @@ class TencentCaptchaProvider:
 
         headers = {"X-API-Token": api_token} if api_token else {}
         try:
+            # 超时放宽到 60s：自建打码服务冷启动（首次加载模型）实测约 30s，
+            # 30s 会误判超时并降级；预热后约 7s。
             resp = requests.post(
                 api_url,
                 headers=headers,
@@ -569,7 +571,7 @@ class TencentCaptchaProvider:
                     "captcha": ("captcha.jpg", captcha_b, "image/jpeg"),
                     "sprite": ("sprite.jpg", sprite_b, "image/jpeg"),
                 },
-                timeout=30,
+                timeout=60,
             )
             if resp.status_code != 200:
                 logger_adapter.warning(
