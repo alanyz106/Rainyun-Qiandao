@@ -91,15 +91,30 @@ def _pick_reward():
 # ------------------------------------------------------------------ 登录
 
 def relogin(username, password, user_agent=None):
-    """Cookie 失效时的登录兜底。
+    """Cookie 失效时的登录 —— 纯请求，不启动浏览器。
 
-    雨云登录页有腾讯 tcaptcha，纯请求无法稳定通过，因此这里复用旧 Selenium
-    实现 —— 但它**只在 Cookie 真失效时**才启动，正常情况下一天都不会跑。
+    登录接口的验证码是触发式的：先不带 cap_token 试，回 10004 才需要过人机验证。
+    那个人机验证就是 CapCaptcha，由 rainyun.cap 在本地算掉，
+    所以整条登录链路也不需要浏览器了。
+
+    只有在 `LOGIN_ALLOW_BROWSER=1` 且纯请求登录失败时，才退回旧的 Selenium 实现
+    （留作极端情况下的手动兜底）。
     """
-    logger.info("[%s] Cookie 已失效，启动浏览器登录（仅此一次）", mask_user(username))
-    from rainyun.checkin_legacy import selenium_login_cookies
+    logger.info("[%s] Cookie 已失效，开始纯请求登录", mask_user(username))
+    try:
+        from rainyun.login import login as pure_login
 
-    return selenium_login_cookies(username, password, user_agent=user_agent)
+        cookies, user = pure_login(username, password, user_agent=user_agent)
+        logger.info("[%s] 登录成功：%s", mask_user(username), user.get("Name"))
+        return cookies
+    except Exception as exc:
+        logger.error("[%s] 纯请求登录失败: %s", mask_user(username), exc)
+        if (os.getenv("LOGIN_ALLOW_BROWSER") or "").strip() not in ("1", "true", "yes"):
+            raise
+        logger.warning("[%s] 回退到浏览器登录（LOGIN_ALLOW_BROWSER 已开启）", mask_user(username))
+        from rainyun.checkin_legacy import selenium_login_cookies
+
+        return selenium_login_cookies(username, password, user_agent=user_agent)
 
 
 # ------------------------------------------------------------------ 单账号
