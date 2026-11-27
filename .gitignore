@@ -53,3 +53,6 @@ CLAUDE.md
 dataset/
 rainyun/captcha/models/
 X-AnyLabeling*.exe
+
+# Playwright CLI 运行产物
+.playwright-cli/
