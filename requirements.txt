@@ -1,7 +1,15 @@
-ddddocr~=1.5.6
+# 签到主链路（纯请求）
 requests~=2.32.4
+# PoW 兜底：Node 不可用时在进程内跑官方 hashwx.wasm（默认走 node，见 rainyun/cap/pow.py）
+wasmtime>=25.0
+
+# 登录兜底：仅当 Cookie 失效才启动浏览器过一次滑块验证码
 selenium~=4.15.0
+
+# 旧的 tcaptcha 本地 CV 打码（现仅在登录兜底 / 排障时可能用到）
+ddddocr~=1.5.6
 opencv-python-headless~=4.12.0.88
-schedule~=1.2.0
 onnxruntime~=1.21.0
+
+schedule~=1.2.0
 # 注：原 freeproxy 免费代理库已随迁移移除（本机国内网络直连，无需代理）

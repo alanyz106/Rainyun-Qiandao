@@ -1,794 +1,409 @@
+"""每日签到主流程（纯请求版）。
+
+设计原则
+--------
+1. **默认全程不发浏览器**。签到只是一个 HTTP 请求；浏览器既慢又占内存
+   （本机 1.8G，双开 Chrome 会直接 OOM → "chrome not reachable"）。
+2. **Cookie 有效就不登录**。只有接口明确回「未登录」才走登录流程。
+3. **验证码交给专门的求解器**。雨云每日签到用 CapCaptcha，
+   `rainyun.cap` 能在纯 Python 里算出来（见该包文档）。
+4. **失败要能说清原因**，便于定时任务排查。
+
+旧版 Selenium 流程保留在 `rainyun/checkin_legacy.py`，仅供登录兜底与排查。
+"""
+
 import logging
 import os
-import random
 import time
-from datetime import timedelta
 
-import schedule
-
-from rainyun import config as rconfig
-from rainyun.account import load_cookies, parse_accounts, save_cookies
-from rainyun.browser import (
-    generate_fingerprint_script,
-    init_selenium,
+from rainyun.account import parse_accounts
+from rainyun.api import (
+    REWARD_POINT,
+    REWARD_TICKET,
+    STATUS_CLAIMABLE,
+    STATUS_DONE,
+    NotLoggedIn,
+    RainyunApiError,
+    RainyunClient,
 )
-from rainyun.captcha import get_captcha_provider
-from rainyun.config import import_selenium_modules, now_local, unload_selenium_modules
-from rainyun.config import logger as config_logger
-from rainyun.report import generate_html_report, generate_markdown_report, generate_summary_report, save_daily_record, save_screenshot
+from rainyun.cap import CapError, solve_cap_token
+from rainyun.config import now_local
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_CAP_SITE_KEY = "d70bd4ba88"
 
-def _kill_process_tree(root_pid, log=None):
-    """按 PID 树精确终止残留进程（先叶后根），绝不使用 pkill -f 模糊匹配。
 
-    为什么需要按树清理：
-      chromedriver -> chrome 主进程 -> renderer/gpu/zygote(--type=...) 孙进程
-    只 `pkill -P <chromedriver_pid>` 杀不到孙进程。这些残留会继续持有
-    Actions step 的 stdout 管道，runner 因此永远等不到管道关闭，
-    表现为「脚本已全部跑完，但 step 仍挂死数十分钟」。
+# ------------------------------------------------------------------ 工具
 
-    安全性：仅遍历 root_pid 自己这棵子树的 PID，不接触任何无关进程，
-    也绝不会匹配到本进程自身或 runner 的进程链（这正是旧 -f 写法的致命问题）。
+def mask_user(username):
+    """脱敏用户名，避免日志泄漏完整账号。"""
+    if not username:
+        return "***"
+    if len(username) <= 6:
+        return username[:2] + "***"
+    return f"{username[:3]}***{username[-3:]}"
+
+
+def _cookie_path(username):
+    import hashlib
+
+    digest = hashlib.md5(username.encode()).hexdigest()[:16]
+    return os.path.join("temp", "cookies", f"{digest}.json")
+
+
+def _load_cookies(username):
+    import json
+
+    path = _cookie_path(username)
+    if not os.path.exists(path):
+        return None, path
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh), path
+    except Exception as exc:
+        logger.warning("读取 Cookie 失败(%s): %s", path, exc)
+        return None, path
+
+
+def _save_cookies(cookies, path):
+    import json
+
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cookies, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        logger.info("Cookie 已回写本地")
+    except Exception as exc:
+        logger.warning("回写 Cookie 失败: %s", exc)
+
+
+def _pick_reward():
+    """按 CHECKIN_REWARD 决定领「积分」还是「抽奖券」。"""
+    prefer = (os.getenv("CHECKIN_REWARD") or "积分").strip()
+    if "抽奖" in prefer or "券" in prefer or "ticket" in prefer.lower():
+        return REWARD_TICKET, "抽奖券 × 1"
+    return REWARD_POINT, "500 积分"
+
+
+# ------------------------------------------------------------------ 登录
+
+def relogin(username, password, user_agent=None):
+    """Cookie 失效时的登录兜底。
+
+    雨云登录页有腾讯 tcaptcha，纯请求无法稳定通过，因此这里复用旧 Selenium
+    实现 —— 但它**只在 Cookie 真失效时**才启动，正常情况下一天都不会跑。
     """
-    import subprocess as _sp
+    logger.info("[%s] Cookie 已失效，启动浏览器登录（仅此一次）", mask_user(username))
+    from rainyun.checkin_legacy import selenium_login_cookies
 
-    if not root_pid or root_pid <= 1:
-        return
-
-    def _children_of(pid):
-        """返回 pid 的直接子进程 PID 列表。"""
-        try:
-            out = _sp.run(['pgrep', '-P', str(pid)],
-                          capture_output=True, text=True, timeout=5)
-            return [int(x) for x in out.stdout.split() if x.strip().isdigit()]
-        except Exception:
-            return []
-
-    killed = []
-
-    def _kill(pid):
-        try:
-            _sp.run(['kill', '-9', str(pid)],
-                    stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5)
-            killed.append(pid)
-        except Exception:
-            pass
-
-    # 必须「递归后序」：先杀完所有子孙，最后才杀当前节点。
-    # 不能先收集再逆序 kill —— 一旦父进程被 SIGKILL，其子进程会立刻被 init
-    # 接管，pgrep -P 就查不到了，后续遍历会漏杀整棵子树（实测踩过此坑）。
-    def _walk(pid, depth=0):
-        if depth > 32:  # 防御性上限，避免异常进程链导致深递归
-            return
-        for kid in _children_of(pid):
-            _walk(kid, depth + 1)
-            _kill(kid)
-
-    # 1) 先自底向上清掉整棵子树
-    _walk(root_pid)
-
-    # 2) 再处理根进程本身。此处不依赖调用方：
-    #    driver.quit() 之后 chromedriver 通常已退出（kill 是安全的 no-op），
-    #    但若它仍存活并持有管道，必须一并回收，否则 step 依旧卡住。
-    _kill(root_pid)
-
-    if killed and log is not None:
-        log.debug(f"已清理 {len(killed)} 个残留进程 (root={root_pid}): {killed}")
+    return selenium_login_cookies(username, password, user_agent=user_agent)
 
 
-def _is_ssl_blocked_text(text):
-    """检测页面文字是否为 SSL/证书警告页（代理 MITM 或连接不安全）。
-    headless Chrome 拒绝 MITM 代理的伪造证书时会显示 "Your connection is not private"。
-    """
-    if not text:
-        return False
-    text_lower = text.lower()
-    ssl_keywords = (
-        "your connection is not private",   # Chrome NET::ERR_CERT_AUTHORITY_INVALID 等
-        "your connection is not secure",    # Firefox
-        "net::err_cert",                    # Chrome 各类证书错误
-        "net::err_ssl",                     # Chrome SSL 协议错误
-        "potential security risk ahead",    # Firefox 警告页
-        "ssl_error",                        # 通用 SSL 错误
+# ------------------------------------------------------------------ 单账号
+
+def checkin_account(username, password, user_agent=None):
+    """单账号签到，返回与旧版兼容的 result dict。"""
+    masked = mask_user(username)
+    started = time.time()
+    result = {
+        "status": False,
+        "msg": "",
+        "points": 0,
+        "username": masked,
+        "retries": 0,
+        "screenshot": None,
+        "proxy": None,
+        "proxy_failed": False,
+        "mode": "pure-request",
+    }
+
+    cookies, cookie_path = _load_cookies(username)
+    client = RainyunClient(cookies=cookies, user_agent=user_agent)
+
+    # 1) 登录态
+    if not _ensure_logged_in(username, password, client, cookie_path, masked, result, user_agent):
+        return result
+    client = result.pop("_client")
+
+    # 2) 查任务状态
+    try:
+        task = client.get_checkin_task()
+    except NotLoggedIn:
+        result["msg"] = "查询任务时提示未登录"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+    except RainyunApiError as exc:
+        result["msg"] = f"查询任务失败: {exc}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+
+    if task is None:
+        result["msg"] = "未找到「每日签到」任务（页面结构可能已变）"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+
+    status = task.get("Status")
+    points_before = _safe_points(client)
+    result["points"] = points_before
+
+    if status == STATUS_DONE:
+        logger.info("[%s] 今日已签到（Status=%s），当前积分 %s", masked, status, points_before)
+        result.update(status=True, msg="今日已签到")
+        return result
+
+    if status != STATUS_CLAIMABLE:
+        result["msg"] = f"签到任务状态异常: Status={status}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+
+    # 3) 过验证码（纯请求）
+    site_key = task.get("cap_site_key") or DEFAULT_CAP_SITE_KEY
+    reward, reward_label = _pick_reward()
+    logger.info(
+        "[%s] 开始签到：site_key=%s，目标奖励=%s", masked, site_key, reward_label
     )
-    return any(kw in text_lower for kw in ssl_keywords)
-
-
-def dismiss_modal_confirm(driver, timeout):
-    modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
-    By = modules['By']
-    TimeoutException = modules['TimeoutException']
-
-    wait = WebDriverWait(driver, min(timeout, 5))
     try:
-        confirm = wait.until(
-            EC.element_to_be_clickable(
-                (By.XPATH, "//footer[contains(@id,'modal') and contains(@id,'footer')]//button[contains(normalize-space(.), '确认')]")
-            )
-        )
-        try:
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", confirm)
-        except Exception:
-            pass
-        time.sleep(0.2)
-        confirm.click()
-        logger.info("已关闭弹窗：确认")
-        time.sleep(0.5)
-        return True
-    except TimeoutException:
-        return False
-    except Exception:
-        try:
-            confirm = driver.find_element(By.XPATH, "//button[contains(normalize-space(.), '确认') and contains(@class,'btn')]")
-            driver.execute_script("arguments[0].click();", confirm)
-            logger.info("已关闭弹窗：确认")
-            time.sleep(0.5)
+        cap_token = solve_cap_token(site_key, user_agent=user_agent)
+    except CapError as exc:
+        result["msg"] = f"验证码求解失败: {exc}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+    except Exception as exc:
+        result["msg"] = f"验证码求解异常: {exc}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+
+    # 4) 提交签到
+    try:
+        client.submit_checkin(cap_token, reward=reward)
+    except NotLoggedIn:
+        result["msg"] = "提交签到时提示未登录"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+    except RainyunApiError as exc:
+        result["msg"] = f"签到提交失败: {exc}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return result
+
+    # 5) 复核
+    if not _verify_done(client):
+        result["msg"] = "签到接口已返回成功，但任务状态未变更"
+        logger.warning("[%s] %s", masked, result["msg"])
+        return result
+
+    points_after = _safe_points(client)
+    result.update(status=True, msg="签到成功", points=points_after)
+    logger.info(
+        "[%s] 签到成功，奖励=%s，积分 %s → %s（耗时 %.1fs）",
+        masked, reward_label, points_before, points_after, time.time() - started,
+    )
+    _save_cookies(client.export_cookies(), cookie_path)
+    return result
+
+
+def _ensure_logged_in(username, password, client, cookie_path, masked, result, user_agent):
+    """确保处于登录态；必要时走一次登录。成功后把 client 放进 result["_client"]。"""
+    try:
+        if client.is_logged_in():
+            logger.info("[%s] Cookie 有效，免密登录成功 🎉", masked)
+            result["_client"] = client
             return True
-        except Exception:
-            return False
+    except NotLoggedIn:
+        pass
+    except RainyunApiError as exc:
+        result["msg"] = f"登录态检查失败: {exc}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return False
 
-
-def wait_captcha_or_modal(driver, timeout):
-    modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
-    By = modules['By']
-    TimeoutException = modules['TimeoutException']
-
-    def find_visible_tcaptcha_iframe():
-        try:
-            iframes = driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
-        except Exception:
-            return None
-        for fr in iframes:
-            try:
-                if fr.is_displayed() and fr.size.get("width", 0) > 0 and fr.size.get("height", 0) > 0:
-                    return fr
-            except Exception:
-                continue
-        return None
-
-    end_time = time.time() + min(timeout, 20)
-    while time.time() < end_time:
-        if dismiss_modal_confirm(driver, timeout):
-            return "modal"
-        try:
-            iframe = find_visible_tcaptcha_iframe()
-            if iframe:
-                return "captcha"
-        except Exception:
-            pass
-        time.sleep(0.3)
-    return "none"
-
-
-def run_checkin(account_user=None, account_pwd=None):
-    """执行单个账号的签到任务"""
-    modules = import_selenium_modules()
-    webdriver = modules['webdriver']
-    ActionChains = modules['ActionChains']
-    By = modules['By']
-    EC = modules['EC']
-    WebDriverWait = modules['WebDriverWait']
-    TimeoutException = modules['TimeoutException']
-    WebDriverException = modules['WebDriverException']
-    import subprocess
-
-    current_user = account_user or rconfig.user
-    current_pwd = account_pwd or rconfig.pwd
-    driver = None
-    retry_stats = {'count': 0}
-
-    masked_user = f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}"
-
-    class PrefixAdapter(logging.LoggerAdapter):
-        def process(self, msg, kwargs):
-            return '[%s] %s' % (self.extra['prefix'], msg), kwargs
-
-    logger_adapter = PrefixAdapter(logger, {'prefix': masked_user})
-
-    proxy = None
-    proxy_failed = False
+    logger.info("[%s] 本地 Cookie 不存在或已失效，需要登录", masked)
     try:
-        logger_adapter.info(f"开始执行签到任务...")
+        cookies = relogin(username, password, user_agent=user_agent)
+    except Exception as exc:
+        result["msg"] = f"登录失败: {exc}"
+        logger.error("[%s] %s", masked, result["msg"])
+        return False
 
-        # 本机为国内网络环境，直连 app.rainyun.com，无需任何代理。
-        # （原 GitHub Actions 的代理获取逻辑已随迁移移除）
-        proxy = None
+    client = RainyunClient(cookies=cookies, user_agent=user_agent)
+    if not client.is_logged_in():
+        result["msg"] = "登录失败：登录后仍非登录态"
+        logger.error("[%s] %s", masked, result["msg"])
+        return False
 
-        logger_adapter.info("初始化 Selenium（账号专属配置）")
-        driver = init_selenium(current_user, proxy=proxy)
-        from rainyun.config import apply_browser_timezone
-        apply_browser_timezone(driver)
+    _save_cookies(client.export_cookies(), cookie_path)
+    result["_client"] = client
+    return True
 
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
 
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": fingerprint_js
-        })
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+def _safe_points(client):
+    try:
+        return client.get_points()
+    except Exception:
+        return 0
 
-        timeout = rconfig.timeout
-        wait = WebDriverWait(driver, timeout)
 
-        # 加载 Cookie 并直接跳转积分页
-        # 慢代理或断连会导致 driver.get() 抛 WebDriverException（ERR_PROXY_CONNECTION_FAILED 等），
-        # 需要捕获并标记为代理失败，让重试机制换新代理而非复用旧代理。
-        proxy_failed = False
+def _verify_done(client, tries=3, interval=2):
+    """提交后复核任务状态，避免「接口 200 但实际没生效」。"""
+    for i in range(tries):
+        time.sleep(interval)
         try:
-            load_cookies(driver, current_user)
-            logger_adapter.info("正在跳转积分页...")
-            driver.get("https://app.rainyun.com/account/reward/earn")
-            time.sleep(3)
-        except WebDriverException as e:
-            error_msg = str(e)
-            if any(kw in error_msg for kw in (
-                "ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
-                "ERR_TIMED_OUT", "ERR_CONNECTION", "ERR_CERT", "ERR_SSL",
-                "Timed out receiving message from renderer"
-            )):
-                logger_adapter.error(f"代理连接失败，页面无法加载: {error_msg[:200]}")
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False, 'msg': '代理连接失败，页面无法加载', 'points': 0,
-                    'username': masked_user,
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
-                    'proxy': proxy, 'proxy_failed': True
-                }
-            raise
+            task = client.get_checkin_task()
+        except Exception as exc:
+            logger.debug("复核查询失败: %s", exc)
+            continue
+        if task and task.get("Status") == STATUS_DONE:
+            return True
+        logger.debug(
+            "复核第 %d 次：Status=%s", i + 1, task.get("Status") if task else None
+        )
+    return False
 
-        if "/auth/login" in driver.current_url:
-            logger_adapter.info("Cookie 已失效，使用账号密码登录")
 
-            try:
-                username = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
-                password = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-                login_button = wait.until(EC.visibility_of_element_located((By.XPATH,
-                    '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
-                username.send_keys(current_user)
-                password.send_keys(current_pwd)
-
-                # 关键：取消勾选 "7天免登录"（默认勾选会触发简化验证流程，导致验证码点选图片不下发）
-                try:
-                    remember_me = driver.find_element(By.ID, 'remember-me')
-                    if remember_me.is_selected():
-                        driver.execute_script("arguments[0].click();", remember_me)
-                        logger_adapter.info("已取消勾选'7天免登录'，确保验证码图片正常下发")
-                except Exception as e:
-                    logger_adapter.debug(f"取消免登录勾选失败(忽略): {e}")
-
-                login_button.click()
-
-                # 登录页验证码为"软拦截"：账号密码正确时，即使不破解，
-                # 腾讯验证码超时后也会自动放行、表单提交成功并跳转。
-                # 在 GH headless 下 #slideBg 不可见，强行破解会让本地 OCR 白等 max(timeout,60)s 超时，
-                # 因此这里不再破解登录页验证码，点登录后直接轮询等待跳转到登录成功态。
-                logger_adapter.info("已点击登录，等待验证码软放行与页面跳转...")
-                logged_in = False
-                login_wait_end = time.time() + min(timeout, 30)
-                while time.time() < login_wait_end:
-                    try:
-                        current = driver.current_url
-                        if "/dashboard" in current or "/account" in current:
-                            logged_in = True
-                            break
-                    except Exception:
-                        pass
-                    dismiss_modal_confirm(driver, 5)
-                    time.sleep(2)
-            except TimeoutException:
-                logger_adapter.error("页面加载超时")
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False, 'msg': '页面加载超时', 'points': 0,
-                    'username': masked_user,
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
-                    'proxy': proxy, 'proxy_failed': proxy_failed
-                }
-
-            time.sleep(2)
-            driver.switch_to.default_content()
-            dismiss_modal_confirm(driver, timeout)
-
-            if "/dashboard" in driver.current_url or "/account" in driver.current_url:
-                logger_adapter.info("登录成功！")
-                save_cookies(driver, current_user)
-                driver.get("https://app.rainyun.com/account/reward/earn")
-                time.sleep(2)
-            else:
-                logger_adapter.error(f"登录失败，当前页面: {driver.current_url}")
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False, 'msg': '登录失败', 'points': 0,
-                    'username': masked_user,
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
-                    'proxy': proxy, 'proxy_failed': proxy_failed
-                }
-        else:
-            logger_adapter.info("Cookie 有效，免密登录成功！🎉")
-
-        if "/account/reward/earn" not in driver.current_url:
-            driver.get("https://app.rainyun.com/account/reward/earn")
-
-        driver.implicitly_wait(5)
-        time.sleep(1)
-        dismiss_modal_confirm(driver, timeout)
-        dismiss_modal_confirm(driver, timeout)
-
-        checkin_xpath = '//div[contains(@class, "card-header")]//span[contains(text(), "每日签到")]/ancestor::div[contains(@class, "card-header")]//*[contains(@class, "badge")]'
-        checkin_xpath_fallback = '//div[contains(@class, "card")]//span[contains(text(), "每日签到")]/../..//*[contains(@class, "badge")]'
-        checkin_xpath_link = '//span[contains(text(), "每日签到")]/..//a[contains(@class, "badge") or contains(text(), "领取奖励")]'
-
-        earn = None
-        for xpath in [checkin_xpath, checkin_xpath_fallback, checkin_xpath_link]:
-            try:
-                earn = WebDriverWait(driver, 5).until(
-                    EC.presence_of_element_located((By.XPATH, xpath))
-                )
-                break
-            except TimeoutException:
-                continue
-
-        if earn is None:
-            logger_adapter.error("无法找到每日签到按钮")
-            body_text = ""
-            try:
-                body_text = driver.find_element(By.TAG_NAME, "body").text[:500]
-                logger_adapter.error(f"页面可见文字（前500字）: {body_text}")
-            except Exception:
-                pass
-            # 识别代理 SSL 中间人：headless Chrome 拒绝 MITM 证书 → 显示 "Your connection is not private"。
-            # 此类失败必须标记 proxy_failed，否则重试会复用同一个坏代理 → 重复失败。
-            ssl_blocked = _is_ssl_blocked_text(body_text)
-            if ssl_blocked:
-                proxy_failed = True
-                logger_adapter.error("检测到代理 SSL 拦截（MITM），标记 proxy_failed 以便重试换代理")
-            # 代理已配置但页面几乎空白：免费代理时通时断，验证阶段通过不代表浏览器会话可用，
-            # 常见表现为 ERR_PROXY_CONNECTION_FAILED 后页面 JS 未渲染、body 无文字。
-            # 有代理 + 页面空白 → 判定代理失效，标记 proxy_failed 让重试换新代理。
-            if proxy and len(body_text.strip()) < 20:
-                proxy_failed = True
-                logger_adapter.error(
-                    "检测到代理已配置但页面空白（body 无文字），疑似代理失效，标记 proxy_failed 以便重试换代理"
-                )
-            screenshot_path = save_screenshot(driver, current_user, status="failure")
-            return {
-                'status': False,
-                'msg': '代理 SSL 拦截：页面无法加载' if ssl_blocked else '签到按钮未找到',
-                'points': 0,
-                'username': masked_user,
-                'retries': retry_stats['count'], 'screenshot': screenshot_path,
-                'proxy': proxy, 'proxy_failed': ssl_blocked or proxy_failed
-            }
-
-        btn_text = earn.text.strip()
-
-        # 签到前先读取积分
-        points_before = 0
-        try:
-            points_raw_before = driver.find_element(By.XPATH,
-                                                     '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute(
-                "textContent")
-            import re
-            points_before = int(''.join(re.findall(r'\d+', points_raw_before)))
-            logger_adapter.info(f"签到前积分: {points_before}")
-        except Exception as e:
-            logger_adapter.warning(f"读取签到前积分失败: {e}")
-
-        if "领取奖励" in btn_text:
-            logger_adapter.info("开始点击领取奖励...")
-            earn.click()
-            captcha_timeout = max(timeout, 20)
-            state = wait_captcha_or_modal(driver, captcha_timeout)
-            if state == "captcha":
-                logger_adapter.info("处理验证码")
-                try:
-                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
-                    driver.switch_to.frame(captcha_iframe)
-                    captcha_provider = get_captcha_provider()
-                    captcha_provider.solve(driver, timeout, retry_stats, logger_adapter)
-                finally:
-                    driver.switch_to.default_content()
-                driver.implicitly_wait(5)
-            else:
-                logger_adapter.info("未触发验证码")
-
-            time.sleep(3)
-            retry_check = 0
-            checkin_success = False
-            while retry_check < 5 and not checkin_success:
-                earn_verify = None
-                for v_xpath in [checkin_xpath, checkin_xpath_fallback, checkin_xpath_link]:
-                    try:
-                        earn_verify = WebDriverWait(driver, 3).until(
-                            EC.presence_of_element_located((By.XPATH, v_xpath))
-                        )
-                        break
-                    except TimeoutException:
-                        continue
-                if earn_verify is not None:
-                    btn_after = earn_verify.text.strip()
-                    if "已完成" in btn_after:
-                        logger_adapter.info(f"签到验证通过，按钮文字变为: [{btn_after}]")
-                        checkin_success = True
-                        break
-
-                # 兜底：按钮自身没读到"已完成"时，只检查"每日签到"这一行内的文字。
-                # 原实现是在整个 <body> 里搜"已完成"，会命中页面上其它任务
-                # （关注B站号/加入用户群/关注淘宝店等）的"已完成"，导致签到
-                # 实际未生效却误报成功（2026-09-07 实测）。收窄到签到行内避免误判。
-                if not checkin_success:
-                    try:
-                        checkin_row_text = driver.find_element(
-                            By.XPATH,
-                            '//span[contains(text(), "每日签到")]/ancestor::div'
-                            '[contains(@class, "card")][1]'
-                        ).text
-                        if "已完成" in checkin_row_text:
-                            logger_adapter.info(
-                                f"每日签到行内检测到'已完成'，签到验证通过 "
-                                f"(行内文字: [{checkin_row_text.strip()[:60]}])"
-                            )
-                            checkin_success = True
-                            break
-                        logger_adapter.debug(
-                            f"每日签到行内未出现'已完成'，当前行文字: "
-                            f"[{checkin_row_text.strip()[:60]}]"
-                        )
-                    except Exception as e:
-                        logger_adapter.debug(f"读取每日签到行失败: {e}")
-
-                if not checkin_success:
-                    logger_adapter.warning(f"签到后按钮文字仍为 [领取奖励]，等待重试 ({retry_check+1}/5)")
-                    time.sleep(3)
-                    retry_check += 1
-
-            if not checkin_success:
-                logger_adapter.error("签到验证失败：点击领取奖励后按钮状态未改变")
-                screenshot_path = save_screenshot(driver, current_user, status="failure")
-                return {
-                    'status': False, 'msg': '签到失败：验证码未正确处理或签到未生效', 'points': 0,
-                    'username': masked_user,
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
-                    'proxy': proxy, 'proxy_failed': proxy_failed
-                }
-        else:
-            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
-
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute(
-            "textContent")
-        import re
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
-        if not os.getenv('CI'):
-            logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
-
-        # 判断是"今日已签到"还是"签到成功"
-        is_already_checked_in = "领取奖励" not in btn_text
-        if is_already_checked_in:
-            logger_adapter.info("今日已签到，无需重复签到")
-            screenshot_path = save_screenshot(driver, current_user, status="success")
-            return {
-                'status': True,
-                'msg': '今日已签到',
-                'points': current_points,
-                'username': masked_user,
-                'retries': retry_stats['count'],
-                'screenshot': screenshot_path,
-                'proxy': proxy, 'proxy_failed': proxy_failed
-            }
-
-        # 签到后积分验证
-        if points_before > 0 and current_points <= points_before:
-            logger_adapter.warning(f"签到后积分未增加（签到前: {points_before}, 签到后: {current_points}），签到可能失败")
-            screenshot_path = save_screenshot(driver, current_user, status="failure")
-            return {
-                'status': False,
-                'msg': '签到失败：积分未增加',
-                'points': current_points,
-                'username': masked_user,
-                'retries': retry_stats['count'],
-                'screenshot': screenshot_path,
-                'proxy': proxy, 'proxy_failed': proxy_failed
-            }
-
-        logger_adapter.info(f"签到成功，积分从 {points_before} 增加到 {current_points}")
-        screenshot_path = save_screenshot(driver, current_user, status="success")
-        return {
-            'status': True,
-            'msg': '签到成功',
-            'points': current_points,
-            'username': masked_user,
-            'retries': retry_stats['count'],
-            'screenshot': screenshot_path,
-            'proxy': proxy, 'proxy_failed': proxy_failed
-        }
-
-    except Exception as e:
-        error_msg = str(e)
-        # 判断异常是否由代理引起（ERR_PROXY_CONNECTION_FAILED、renderer 超时等）
-        is_proxy_error = any(kw in error_msg for kw in (
-            "ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
-            "ERR_TIMED_OUT", "ERR_CONNECTION", "ERR_CERT", "ERR_SSL",
-            "Timed out receiving message from renderer"
-        ))
-        # 代理环境下，元素找不到通常是代理过慢导致页面 JS 未完整渲染
-        if proxy and not is_proxy_error and "no such element" in error_msg.lower():
-            is_proxy_error = True
-        logger_adapter.error(f"签到任务执行失败: {e}")
-        import traceback
-        logger_adapter.error(f"详细错误信息: {traceback.format_exc()}")
-        screenshot_path = None
-        if driver is not None:
-            screenshot_path = save_screenshot(driver, current_user, status="failure")
-        return {
-            'status': False,
-            'msg': f'执行异常: {str(e)[:50]}...',
-            'points': 0,
-            'username': masked_user,
-            'retries': retry_stats['count'],
-            'screenshot': screenshot_path,
-            'proxy': proxy, 'proxy_failed': is_proxy_error
-        }
-    finally:
-        if driver is not None:
-            try:
-                logger_adapter.info("正在关闭 WebDriver...")
-
-                try:
-                    driver.quit()
-                    logger_adapter.info("WebDriver 已安全关闭")
-                except Exception as e:
-                    logger_adapter.error(f"关闭 WebDriver 时出错: {e}")
-
-                time.sleep(1)
-
-                try:
-                    if hasattr(driver, 'service') and driver.service.process:
-                        process = driver.service.process
-                        pid = process.pid
-
-                        if os.name == 'posix' and pid:
-                            try:
-                                logger_adapter.info(f"正在清理 PID {pid} 的衍生进程...")
-                                # 按 PID 树精确清理，绝不使用 -f 模糊匹配：
-                                # -f 会误伤命令行含该模式的无关进程甚至自身进程链
-                                # （2026-09-08 曾导致 Actions step 挂死 40+ 分钟）。
-                                #
-                                # 只 pkill -P <chromedriver_pid> 是不够的：那只能杀掉
-                                # chrome 主进程，而 renderer/gpu/zygote 等 --type= 子进程
-                                # 是 chrome 的孙进程，杀不到。这些残留会继续持有
-                                # Actions step 的 stdout 管道，使 runner 永远等不到
-                                # 管道关闭 —— 表现就是「脚本已跑完但 step 挂死 50 分钟」。
-                                # 因此这里按整个进程树精确回收：先叶后根，逐级 kill。
-                                _kill_process_tree(pid, logger_adapter)
-                            except Exception:
-                                pass
-
-                        if process.poll() is None:
-                            process.terminate()
-                            try:
-                                process.wait(timeout=2)
-                            except subprocess.TimeoutExpired:
-                                process.kill()
-                                process.wait()
-                            logger_adapter.info(f"已终止 ChromeDriver 进程 (PID: {pid})")
-                except Exception as e:
-                    logger_adapter.debug(f"清理 ChromeDriver 进程时出错: {e}")
-
-            except Exception as e:
-                logger_adapter.error(f"WebDriver 清理过程出现异常: {e}")
-
-        try:
-            unload_selenium_modules()
-            logger.debug("已卸载Selenium模块")
-        except:
-            pass
-
+# ------------------------------------------------------------------ 多账号
 
 def run_all_accounts():
-    """执行所有账号的签到任务"""
-    import concurrent.futures
-
-    max_retries = int(os.getenv("CHECKIN_MAX_RETRIES", "2"))
-    max_workers = int(os.getenv("MAX_WORKERS", "3"))
-    stagger_delay = int(os.getenv("MAX_DELAY", "15"))
-
+    """所有账号依次签到（纯请求，成本极低；默认串行避免任何并发风险）。"""
     accounts = parse_accounts()
-    results = {}
+    if not accounts:
+        logger.error("未配置任何账号")
+        return False
 
-    for i, (username, password) in enumerate(accounts):
-        results[username] = {
-            'password': password,
-            'result': None,
-            'retry_count': 0,
-            'index': i + 1
+    # 串行执行：纯请求成本极低，并发没有任何收益；
+    # 而本机只有 1.8G 内存，一旦并发触发浏览器登录就会 OOM。
+    # （MAX_WORKERS 保留在 .env 里仅为兼容旧配置，此处刻意不读。）
+    max_retries = max(0, int(os.getenv("CHECKIN_MAX_RETRIES", "1")))
+
+    results = {
+        username: {"result": None, "retry_count": 0, "index": idx}
+        for idx, (username, _) in enumerate(accounts, 1)
+    }
+
+    pending = list(accounts)
+    attempt = 0
+    while pending and attempt <= max_retries:
+        if attempt:
+            logger.info(
+                "========== 第 %d 次重试（%d 个账号） ==========", attempt, len(pending)
+            )
+            time.sleep(min(30, 10 * attempt))
+
+        failed = []
+        for username, password in pending:
+            idx = results[username]["index"]
+            logger.info("========== 账号 %d/%d 开始签到 ==========", idx, len(accounts))
+            try:
+                res = checkin_account(username, password)
+            except Exception as exc:
+                logger.exception("账号 %d 执行异常", idx)
+                res = {
+                    "status": False,
+                    "msg": f"执行异常: {exc}",
+                    "points": 0,
+                    "username": mask_user(username),
+                    "retries": 0,
+                    "screenshot": None,
+                }
+            results[username]["result"] = res
+            if res["status"]:
+                logger.info("✅ 账号 %d 完成：%s", idx, res["msg"])
+            else:
+                logger.error("❌ 账号 %d 失败：%s", idx, res["msg"])
+                results[username]["retry_count"] += 1
+                if results[username]["retry_count"] <= max_retries:
+                    failed.append((username, password))
+        pending = failed
+        attempt += 1
+
+    final = [results[u]["result"] for u, _ in accounts]
+    success = [r for r in final if r and r["status"] and r.get("msg") != "今日已签到"]
+    already = [r for r in final if r and r["status"] and r.get("msg") == "今日已签到"]
+
+    _notify(final, success, already, accounts)
+    return bool(success or already)
+
+
+def _notify(final_results, success, already, accounts):
+    """推送结果（沿用旧版通知/报表模块）。"""
+    try:
+        from rainyun.notifications import (
+            DingTalkProvider,
+            EmailProvider,
+            NotificationManager,
+            PushPlusProvider,
+            WXPusherProvider,
+        )
+        from rainyun.report import (
+            generate_html_report,
+            generate_markdown_report,
+            generate_summary_report,
+            save_daily_record,
+        )
+    except Exception as exc:
+        logger.debug("通知模块加载失败: %s", exc)
+        return
+
+    manager = NotificationManager()
+
+    token = os.getenv("PUSHPLUS_TOKEN")
+    if token:
+        manager.add_provider(PushPlusProvider(token))
+    app_token = os.getenv("WXPUSHER_APP_TOKEN")
+    uids = os.getenv("WXPUSHER_UIDS")
+    topics = os.getenv("WXPUSHER_TOPIC_IDS")
+    if app_token and (uids or topics):
+        manager.add_provider(WXPusherProvider(app_token, uids, topics))
+    ding = os.getenv("DINGTALK_ACCESS_TOKEN")
+    if ding:
+        manager.add_provider(DingTalkProvider(ding, os.getenv("DINGTALK_SECRET")))
+
+    smtp_host, smtp_port, smtp_user = (
+        os.getenv("SMTP_HOST"), os.getenv("SMTP_PORT"), os.getenv("SMTP_USER"),
+    )
+    smtp_pass, smtp_to = os.getenv("SMTP_PASS"), os.getenv("SMTP_TO")
+    if smtp_host and smtp_port and smtp_user and smtp_pass:
+        if not smtp_to and accounts and "@" in accounts[0][0]:
+            smtp_to = accounts[0][0]
+        if smtp_to:
+            manager.add_provider(
+                EmailProvider(smtp_host, smtp_port, smtp_user, smtp_pass, smtp_to)
+            )
+
+    if not manager.providers:
+        logger.info("未配置通知渠道，跳过推送")
+        return
+
+    try:
+        save_daily_record(final_results)
+        mode = (os.getenv("SCREENSHOT_MODE") or "none").strip().lower()
+        if mode not in ("all", "failed_only", "none"):
+            mode = "none"
+        context = {
+            "html_email": generate_html_report(final_results, screenshot_mode="none"),
+            "html_full": generate_html_report(final_results, screenshot_mode=mode),
+            "html_lite": generate_html_report(final_results, screenshot_mode="none"),
+            "markdown_full": generate_markdown_report(final_results, compact=False),
+            "markdown_lite": generate_markdown_report(final_results, compact=True),
+            "summary_html": generate_summary_report(final_results, fmt="html"),
+            "summary_markdown": generate_summary_report(final_results, fmt="markdown"),
         }
-
-    pending_accounts = list(accounts)
-    current_attempt = 0
-
-    while pending_accounts and current_attempt <= max_retries:
-        if current_attempt == 0:
-            logger.info(f"========== 开始执行签到任务（共 {len(pending_accounts)} 个账号，并发数: {max_workers}） ==========")
-        else:
-            logger.info(f"========== 第 {current_attempt} 次重试（共 {len(pending_accounts)} 个失败账号） ==========")
-
-        failed_accounts = []
-        future_to_account = {}
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for i, (username, password) in enumerate(pending_accounts):
-                if i > 0 and stagger_delay > 0:
-                    lower_bound = 5
-                    upper_bound = max(5, stagger_delay)
-                    actual_delay = random.randint(lower_bound, upper_bound)
-                    logger.info(f"随机等待 {actual_delay} 秒后启动下一个账号任务...")
-                    time.sleep(actual_delay)
-
-                account_idx = results[username]['index']
-                retry_info = f"（第 {results[username]['retry_count'] + 1} 次尝试）" if results[username]['retry_count'] > 0 else ""
-                logger.info(f"========== 启动账号 {account_idx}/{len(accounts)} {retry_info} ==========")
-
-                # 本机直连，无需代理，重试时直接重新执行即可
-                future = executor.submit(run_checkin, username, password)
-                future_to_account[future] = username
-
-            for future in concurrent.futures.as_completed(future_to_account):
-                username = future_to_account[future]
-                account_idx = results[username]['index']
-
-                try:
-                    result = future.result()
-                    results[username]['result'] = result
-
-                    if result['status']:
-                        logger.info(f"✅ 账号 {account_idx} 签到成功")
-                    else:
-                        logger.error(f"❌ 账号 {account_idx} 签到失败: {result['msg']}")
-                        results[username]['retry_count'] += 1
-                        if results[username]['retry_count'] <= max_retries:
-                            failed_accounts.append((username, results[username]['password']))
-                except Exception as e:
-                    logger.error(f"❌ 账号 {account_idx} 执行异常: {e}")
-                    results[username]['retry_count'] += 1
-                    if results[username]['retry_count'] <= max_retries:
-                        failed_accounts.append((username, results[username]['password']))
-
-        pending_accounts = failed_accounts
-        current_attempt += 1
-
-        if pending_accounts:
-            retry_wait = 60
-            logger.info(f"等待 {retry_wait} 秒后开始重试 {len(pending_accounts)} 个失败账号...")
-            time.sleep(retry_wait)
-
-    final_results = [results[username]['result'] for username, _ in accounts]
-    success_count = len([r for r in final_results if r and r['status'] and r.get('msg') != '今日已签到'])
-    already_checked_in_count = len([r for r in final_results if r and r['status'] and r.get('msg') == '今日已签到'])
-
-    retry_accounts = [(username, results[username]['retry_count']) for username, _ in accounts if results[username]['retry_count'] > 0]
-    if retry_accounts:
-        logger.info(f"重试统计: {len(retry_accounts)} 个账号进行了重试")
-        for username, count in retry_accounts:
-            masked_user = f"{username[:3]}***{username[-3:] if len(username) > 6 else username}"
-            final_status = "成功" if results[username]['result'] and results[username]['result']['status'] else "失败"
-            logger.info(f"  - {masked_user}: 重试 {count} 次, 最终{final_status}")
-
-    if accounts:
-        from rainyun.notifications import DingTalkProvider, EmailProvider, NotificationManager, PushPlusProvider, WXPusherProvider
-
-        notification_manager = NotificationManager()
-
-        push_token = os.getenv("PUSHPLUS_TOKEN")
-        if push_token:
-            logger.info("Configuring PushPlus provider...")
-            notification_manager.add_provider(PushPlusProvider(push_token))
-
-        wx_app_token = os.getenv("WXPUSHER_APP_TOKEN")
-        wx_uids = os.getenv("WXPUSHER_UIDS")
-        wx_topics = os.getenv("WXPUSHER_TOPIC_IDS")
-        if wx_app_token and (wx_uids or wx_topics):
-            logger.info("Configuring WXPusher provider...")
-            notification_manager.add_provider(WXPusherProvider(wx_app_token, wx_uids, wx_topics))
-
-        dingtalk_token = os.getenv("DINGTALK_ACCESS_TOKEN")
-        dingtalk_secret = os.getenv("DINGTALK_SECRET")
-        if dingtalk_token:
-            logger.info("Configuring DingTalk provider...")
-            notification_manager.add_provider(DingTalkProvider(dingtalk_token, dingtalk_secret))
-
-        smtp_host = os.getenv("SMTP_HOST")
-        smtp_port = os.getenv("SMTP_PORT")
-        smtp_user = os.getenv("SMTP_USER")
-        smtp_pass = os.getenv("SMTP_PASS")
-        smtp_to = os.getenv("SMTP_TO")
-
-        if smtp_host and smtp_port and smtp_user and smtp_pass:
-            if not smtp_to and accounts:
-                first_account = accounts[0][0]
-                if '@' in first_account:
-                    smtp_to = first_account
-                    logger.info(f"配置提示: 未填写 SMTP_TO，将使用第一个雨云账号 ({smtp_to}) 作为收件人")
-
-            if smtp_to:
-                logger.info("Configuring Email provider...")
-                notification_manager.add_provider(EmailProvider(smtp_host, smtp_port, smtp_user, smtp_pass, smtp_to))
-
-        if notification_manager.providers:
-            logger.info("正在生成详细推送报告...")
-
-            # 先把今日结果写入 stats/，这样月统计能包含今天
-            save_daily_record(final_results)
-
-            screenshot_mode = os.getenv("SCREENSHOT_MODE", "failed_only").strip().lower()
-            if screenshot_mode not in ('all', 'failed_only', 'none'):
-                logger.warning(f"无效的 SCREENSHOT_MODE '{screenshot_mode}'，使用默认值 'failed_only'")
-                screenshot_mode = 'failed_only'
-            logger.info(f"截图策略: {screenshot_mode}")
-
-            context = {
-                'html_email':        generate_html_report(final_results, screenshot_mode='all'),
-                'html_full':         generate_html_report(final_results, screenshot_mode=screenshot_mode),
-                'html_lite':         generate_html_report(final_results, screenshot_mode='none'),
-                'markdown_full':     generate_markdown_report(final_results, compact=False),
-                'markdown_lite':     generate_markdown_report(final_results, compact=True),
-                'summary_html':      generate_summary_report(final_results, fmt='html'),
-                'summary_markdown':  generate_summary_report(final_results, fmt='markdown'),
-            }
-
-            for key, content in context.items():
-                byte_size = len(content.encode('utf-8'))
-                logger.info(f"内容版本 {key}: {byte_size} bytes ({byte_size/1024:.1f} KB)")
-
-            title = f"雨云签到: {success_count}成功 {already_checked_in_count}已签到 {len(accounts)-success_count-already_checked_in_count}失败"
-            notification_manager.send_all(title, context)
-
-    logger.info("任务完成，执行最终清理...")
-    from rainyun.config import cleanup_zombie_processes
-    cleanup_zombie_processes()
-
-    return success_count > 0 or already_checked_in_count > 0
+        total = len(accounts)
+        title = (
+            f"雨云签到: {len(success)}成功 {len(already)}已签到 "
+            f"{total - len(success) - len(already)}失败"
+        )
+        manager.send_all(title, context)
+    except Exception:
+        logger.exception("推送失败")
 
 
 def scheduled_checkin():
-    """定时任务包装器"""
-    logger.info(f"定时任务触发 - {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
-    success = run_all_accounts()
-
-    if success:
-        logger.info("定时签到任务执行成功！")
+    """供旧调度器调用（RUN_MODE=schedule 时使用）。"""
+    logger.info("定时任务触发 - %s", now_local().strftime("%Y-%m-%d %H:%M:%S"))
+    ok = run_all_accounts()
+    if ok:
+        logger.info("定时签到任务执行成功")
     else:
-        logger.error("定时签到任务执行失败！")
-
-    logger.info("定时任务完成，查看下次执行安排...")
-    time.sleep(1)
-
-    schedule_time = os.getenv("SCHEDULE_TIME", "08:00")
-    current_time = now_local()
-    next_run = current_time.replace(
-        hour=int(schedule_time.split(':')[0]),
-        minute=int(schedule_time.split(':')[1]),
-        second=0,
-        microsecond=0
-    )
-
-    if next_run <= current_time:
-        next_run += timedelta(days=1)
-
-    logger.info(f"✅ 程序继续运行，下次执行时间: {next_run.strftime('%Y-%m-%d %H:%M:%S')}")
-    time_diff = next_run - current_time
-    hours, remainder = divmod(time_diff.total_seconds(), 3600)
-    minutes, _ = divmod(remainder, 60)
-    logger.info(f"距离下次执行还有: {int(hours)}小时{int(minutes)}分钟")
-
-    return success
+        logger.error("定时签到任务执行失败")
+    return ok
