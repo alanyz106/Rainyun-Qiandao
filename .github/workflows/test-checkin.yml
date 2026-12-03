@@ -55,9 +55,7 @@ jobs:
           TIMEOUT: '60000'
           CHECKIN_MAX_RETRIES: '1'
           SCREENSHOT_MODE: 'failed_only'
-          # 远程 YOLO 验证码 API（模型部署在 huasuanyun，配置后主链路走 API，未配置走本地降级）
-          CAPTCHA_API_URL: ${{ secrets.CAPTCHA_API_URL }}
-          CAPTCHA_API_TOKEN: ${{ secrets.CAPTCHA_API_TOKEN }}
+          # 验证码已改为 CapCaptcha 本地求解，无需打码服务配置
         run: |
           python rainyun.py
 
@@ -66,9 +64,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-checkin-logs-${{ github.run_number }}
-          path: |
-            logs/*.log
-            logs/captcha_debug/
+          path: logs/*.log
           retention-days: 7
 
       - name: 上传截图
@@ -78,12 +74,3 @@ jobs:
           name: test-checkin-screenshots-${{ github.run_number }}
           path: temp/screenshots/
           retention-days: 7
-
-      - name: 上传验证码图片归档
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-captcha-images-${{ github.run_number }}
-          path: logs/captcha_archive/
-          if-no-files-found: ignore
-          retention-days: 30

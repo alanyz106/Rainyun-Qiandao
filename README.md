@@ -1,16 +1,31 @@
-# Rainyun-Qiandao-v2.2-docker (Selenium)
+# Rainyun-Qiandao (纯请求版)
 
 **🐳 容器化部署，内置定时任务**
 
-**v2.2-docker 版本更新！**
+**雨云签到工具 —— 每日自动签到，全程不启动浏览器。**
 
-**雨云签到工具 容器化部署后可实现每日自动签到~**
+## 这个分支做了什么
 
-众所周知，雨云为了防止白嫖加入了TCaptcha验证码，但主包对JS逆向一窍不通，纯请求的方法便走不通了。
+上游版本用 **Selenium + ddddocr** 模拟真人过腾讯 TCaptcha 点选验证码，
+识别率约 48%，靠反复重试通过。
 
-因此只能曲线救国，使用 **Selenium+ddddocr** 来模拟真人操作。
+2026-11 雨云把验证码换成了自建的 **CapCaptcha**（[tiagozip/cap](https://github.com/tiagozip/cap)，
+Apache-2.0 开源），于是本分支把整条链路重写成了纯 HTTP 请求：
 
-经不严谨测试，目前的方案验证码识别率高达**48.3%**，不过多次重试最终也能通过验证，那么目的达成！
+- **签到**：一次 `POST` 请求，亚秒级完成
+- **验证码**：Cap 的 PoW 用官方 WASM 本地求解，环境探针（instrumentation）
+  反混淆后在本地复算出 `state` —— 全程不需要浏览器
+- **登录**：同样是纯请求，触发人机验证时也用上面的 Cap 求解器
+- **抽奖 / 背包 / 抽奖券查询**：也都有对应的纯请求 CLI
+
+效果对比：
+
+| | 旧版（Selenium） | 本版（纯请求） |
+| --- | --- | --- |
+| 单次签到耗时 | 数十秒 | 亚秒级（PoW 另需 10~30s） |
+| 内存占用 | Chrome 需 500M+ | 几十 MB |
+| 验证码通过率 | ~48%（靠重试） | 稳定 |
+| 是否启动浏览器 | 是 | **否**（仅手动兜底可选） |
 
 **本分支特色功能：**
 
@@ -19,7 +34,7 @@
 3. ✅ 宝塔面板 (BT Panel) / Linux 特殊虚拟主机运行 —— 提供 `script/run_bt.sh` 脚本，无需配置环境
 4. ✅ 多账号支持 —— 支持配置无限个账号并发签到（使用 `|` 分隔），各账号随机浏览器指纹，并发执行
 5. ✅ 多通道通知 —— 支持 PushPlus、WXPusher、钉钉、邮件等多种通知方式
-6. ✅ 验证码破解 —— 自建打码服务为主链路，失败自动降级本地 `ddddocr` + OpenCV
+6. ✅ 验证码破解 —— CapCaptcha 纯本地求解（WASM PoW + instrumentation 复算），无需打码服务
 7. ✅ 智能截图 —— 签到成功/失败自动截图并压缩上传，不仅有图有真相，还节省流量
 
 ## 食用方法
@@ -85,16 +100,17 @@ cp .env.example .env
 | `TIMEOUT` | 请求超时时间（毫秒） | `30000` |
 | `CHECKIN_MAX_RETRIES` | 签到失败最大重试次数 | `2` |
 
-#### 🧩 验证码破解服务（可选）
+#### 🧩 验证码（无需配置）
+
+验证码由代码本地求解，**无需任何配置**。仅有一个可选调优项：
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `CAPTCHA_API_URL` | 自建打码服务地址 | 不填则仅用本地 CV 方案 |
-| `CAPTCHA_API_TOKEN` | 打码服务访问令牌（请求头 `X-API-Token`） | 空 |
-| `CAPTCHA_USE_YOLO_API` | 设为 `0` 强制禁用远程打码、仅本地降级 | `1` |
-| `CAPTCHA_ARCHIVE` | 设为 `0` 关闭验证码样本归档（`logs/captcha_archive/`） | `1` |
+| `CAP_NODE_BIN` | 指定 Node 路径（PoW 求解器） | 自动 `which node` |
+| `CAP_POW_WORKERS` | PoW 并行 worker 数 | `1`（多核才有收益） |
 
-> 本机部署后为国内网络直连雨云，已移除全部代理相关逻辑（原 `PROXY_API_URL` 与免费代理抓取不再存在），也停用了 2captcha 付费打码。
+> 本机部署后为国内网络直连雨云，已移除全部代理相关逻辑（原 `PROXY_API_URL` 与免费代理抓取不再存在）。
+> `TWOCAPTCHA_*`、`CAPTCHA_API_*`、`CAPTCHA_ARCHIVE` 等旧变量已失效（2026-12-03 移除）。
 
 #### 📸 截图与压缩（可选）
 
@@ -197,29 +213,69 @@ pip install -r requirements.txt
 bash /www/wwwroot/Rainyun-Qiandao/script/run_bt.sh
 ```
 
-## 验证码破解（可选）
+## 验证码（无需任何配置）
 
-腾讯点选验证码由自建打码服务破解，调用失败或超时自动降级到本地 `ddddocr` + OpenCV 方案，无需额外配置即可运行。
+雨云现在的验证码是自建 **CapCaptcha**，由 `rainyun/cap/` 在本地求解：
 
-### 配置方式
+1. `POST {sitekey}/challenge` 拿到 token 和题目
+2. 本地解题
+   - **hashwx**（工作量证明，4 道）：跑官方 `hashwx.wasm` 暴力搜索 nonce
+   - **instrumentation**（环境探针，1 道）：反混淆脚本、复算出 `state`
+3. `POST {sitekey}/redeem` 换回最终 token
 
-在 `.env` 文件中添加：
+全程纯 HTTP，**不需要浏览器、不需要打码平台、不需要 API Key**。
+
+### 依赖说明
+
+PoW 求解优先交给 Node 子进程（本机实测约 41k hash/s，一道题 1~15 秒）；
+如果没有 Node，会自动退回进程内 `wasmtime`（慢一些但功能一致）。
 
 ```bash
-# 自建打码服务地址（留空则只用本地 CV 方案）
-CAPTCHA_API_URL=http://127.0.0.1:8080/api/tcaptcha/icon_click/solve
-# 服务访问令牌，请求头 X-API-Token
-CAPTCHA_API_TOKEN=your_token
-# 设为 0 可强制禁用远程打码（回滚开关）
-CAPTCHA_USE_YOLO_API=1
+# 可选：显式指定 node 路径
+CAP_NODE_BIN=/usr/bin/node
 ```
 
-### 工作流程
+### 旧的 tcaptcha 方案
 
-1. 每轮验证码优先请求远程打码服务，携带 `X-API-Token` 鉴权
-2. 远程调用失败、超时或返回不可用时，自动降级到本地 CV 方案
-3. 本地方案仍失败则重新拉取验证码重试（最多 `max_retries` 轮）
+已于 2026-12-03 整体移除（`rainyun/captcha/`、打码平台调用、本地 CV/Siamese、
+`captcha_samples/` 样本归档）。`TWOCAPTCHA_*`、`CAPTCHA_API_*` 等环境变量不再有任何作用。
 
+
+## 命令行工具
+
+除了每日自动签到，还提供了几个纯请求的小工具（都不启动浏览器）：
+
+```bash
+cd Rainyun-Qiandao
+set -a; . ./.env; set +a
+
+# 检查 Cookie 是否还有效（不登录、不签到）
+venv/bin/python -m rainyun.login --check
+
+# 手动登录并回写 Cookie（触发人机验证时自动解 Cap）
+venv/bin/python -m rainyun.login
+venv/bin/python -m rainyun.login cocotea      # 指定账号（子串匹配）
+
+# 查看抽奖券 / 背包
+venv/bin/python -m rainyun.tickets
+
+# 抽奖（有券就抽，没券跳过，不会误扣积分）
+venv/bin/python -m rainyun.gacha --dry-run    # 先看会扣什么
+venv/bin/python -m rainyun.gacha
+```
+
+退出码统一为：`0` 成功 / `2` 有账号失败 / `1` 配置或参数问题。
+
+### 登录兜底（可选）
+
+正常情况纯请求登录就够了。如果哪天 Cap 求解或接口发生变化导致登录失败，
+可以开启浏览器兜底：
+
+```bash
+LOGIN_ALLOW_BROWSER=1 venv/bin/python -m rainyun.login
+```
+
+注意本机内存小的环境（<2G）不要并发执行，Chrome 需要 500M+。
 
 ## 其他注意事项
 
@@ -240,11 +296,21 @@ Rainyun-Qiandao/
 ├── rainyun/                   # 功能模块包
 │   ├── config.py              # 配置、日志、时区、进程管理
 │   ├── notifications.py       # 通知渠道（PushPlus/WXPusher/钉钉/邮件）
-│   ├── browser.py             # 浏览器初始化、指纹脚本
-│   ├── captcha/               # 验证码破解（本地 CV + 自建打码服务）
+│   ├── api.py                 # 雨云业务接口客户端（纯请求）
+│   ├── checkin.py             # 签到主流程（纯请求 + 多账号 + 重试）
+│   ├── login.py               # 纯请求登录（触发式 Cap 验证码）
+│   ├── cap/                   # CapCaptcha 本地求解
+│   │   ├── client.py          #   challenge / redeem
+│   │   ├── pow.py             #   hashwx 工作量证明（Node 桥 + wasmtime 兜底）
+│   │   ├── hashwx_solver.js   #   Node 版 PoW 求解器
+│   │   ├── hashwx.wasm        #   官方 PoW wasm
+│   │   └── instr.py           #   instrumentation 反混淆 + state 复算
+│   ├── tickets.py             # 抽奖券 / 背包查询
+│   ├── gacha.py               # 抽奖（有券就抽）
 │   ├── report.py              # 签到报告生成、截图处理
 │   ├── account.py             # 账号解析、Cookie管理
-│   └── checkin.py             # 签到核心逻辑、多账号并发、定时调度
+│   ├── browser.py             # 浏览器初始化（仅登录兜底用）
+│   └── checkin_legacy.py      # Selenium 登录兜底（可选）
 ├── .github/workflows/         # GitHub Actions 工作流配置
 ├── Dockerfile                 # Docker 镜像构建
 ├── docker-compose.yml         # Docker Compose 编排
@@ -253,6 +319,19 @@ Rainyun-Qiandao/
 ```
 
 ## 更新日志
+
+### 2026-12-03
+- **移除 tcaptcha 遗留**：删除 `rainyun/captcha/`（13 个模块）、12 个打码相关脚本、
+  `captcha_samples/` 样本归档、`archive-captcha-monthly.yml` workflow。
+- `checkin_legacy.py` 从 1105 行精简到约 160 行，只保留 Selenium 登录兜底。
+- `requirements.txt` 去掉 `ddddocr`、`opencv-python-headless`、`onnxruntime`。
+
+### 2026-11-27
+- **签到改为纯请求**：雨云验证码换成自建 CapCaptcha，新增 `rainyun/cap/` 本地求解
+  （hashwx PoW 跑官方 WASM + instrumentation 反混淆复算），不再启动浏览器。
+- 新增 `rainyun/api.py`（业务接口）、`rainyun/tickets.py`（抽奖券查询）、
+  `rainyun/gacha.py`（抽奖）、`rainyun/login.py`（纯请求登录）。
+
 
 ### 2026-06-02
 - 重构项目结构，按功能模块拆分为 `rainyun/` 子包，提高代码可维护性。
