@@ -1,14 +1,20 @@
-# 签到主链路（纯请求）
+# 雨云签到 —— 运行时依赖（刻意保持极简）
+#
+# 2026-12-03 清理后只剩 4 个直接依赖，venv 体积从 556M 降到 95M。
+# 历史包袱（ddddocr / opencv / onnxruntime / numpy / sympy / pillow /
+# freeproxy）已全部移除：雨云改用 CapCaptcha 后，签到与登录都是纯 HTTP，
+# 验证码由 rainyun/cap/ 本地求解（PoW 跑官方 WASM + instrumentation 复算），
+# 不再需要任何图像识别依赖。
+
+# 全部业务请求
 requests~=2.32.4
-# PoW 兜底：Node 不可用时在进程内跑官方 hashwx.wasm（默认走 node，见 rainyun/cap/pow.py）
+
+# PoW 兜底：Node 不可用时在进程内跑官方 hashwx.wasm
+# （默认走 node，见 rainyun/cap/pow.py；node 缺失才用这个）
 wasmtime>=25.0
 
-# 登录兜底：仅在 LOGIN_ALLOW_BROWSER=1 且纯请求登录失败时才启动浏览器
+# 浏览器登录兜底：仅在 LOGIN_ALLOW_BROWSER=1 且纯请求登录失败时才用到
 selenium~=4.15.0
 
+# RUN_MODE=schedule 时的进程内定时调度
 schedule~=1.2.0
-# 注：
-# - 原 freeproxy 免费代理库已随迁移移除（本机国内网络直连，无需代理）
-# - 原 tcaptcha 打码依赖（ddddocr / opencv-python-headless / onnxruntime）
-#   已于 2026-12-03 移除：雨云改用 CapCaptcha 后，签到与登录都走纯请求 + 本地
-#   Cap 求解（rainyun/cap/），不再需要任何图像识别依赖。

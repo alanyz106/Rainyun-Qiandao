@@ -391,13 +391,11 @@ def _notify(final_results, success, already, accounts):
 
     try:
         save_daily_record(final_results)
-        mode = (os.getenv("SCREENSHOT_MODE") or "none").strip().lower()
-        if mode not in ("all", "failed_only", "none"):
-            mode = "none"
+        # 纯请求方案不产生截图，报告里不需要截图占位
         context = {
-            "html_email": generate_html_report(final_results, screenshot_mode="none"),
-            "html_full": generate_html_report(final_results, screenshot_mode=mode),
-            "html_lite": generate_html_report(final_results, screenshot_mode="none"),
+            "html_email": generate_html_report(final_results),
+            "html_full": generate_html_report(final_results),
+            "html_lite": generate_html_report(final_results),
             "markdown_full": generate_markdown_report(final_results, compact=False),
             "markdown_lite": generate_markdown_report(final_results, compact=True),
             "summary_html": generate_summary_report(final_results, fmt="html"),

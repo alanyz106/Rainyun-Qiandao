@@ -227,6 +227,9 @@ bash /www/wwwroot/Rainyun-Qiandao/script/run_bt.sh
 
 ### 依赖说明
 
+运行时只有 4 个依赖：`requests`（业务请求）、`wasmtime`（PoW 兜底）、
+`selenium`（登录兜底）、`schedule`（进程内调度）。完整安装约 92M。
+
 PoW 求解优先交给 Node 子进程（本机实测约 41k hash/s，一道题 1~15 秒）；
 如果没有 Node，会自动退回进程内 `wasmtime`（慢一些但功能一致）。
 
@@ -315,7 +318,6 @@ Rainyun-Qiandao/
 ├── Dockerfile                 # Docker 镜像构建
 ├── docker-compose.yml         # Docker Compose 编排
 ├── requirements.txt           # Python 依赖
-└── stealth.min.js             # 反检测脚本
 ```
 
 ## 更新日志

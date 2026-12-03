@@ -1,0 +1,11 @@
+# 开发 / 校验用依赖（部署环境不需要装）
+#
+#   venv/bin/pip install -r requirements-dev.txt
+#
+-r requirements.txt
+
+# 静态检查
+pyflakes>=3.0
+
+# 校验 GitHub Actions workflow YAML 语法
+PyYAML>=6.0

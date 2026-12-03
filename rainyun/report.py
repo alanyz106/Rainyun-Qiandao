@@ -2,7 +2,6 @@ import calendar
 import json
 import logging
 import os
-import time
 
 from rainyun.config import now_local
 
@@ -13,30 +12,7 @@ BASE64_ICONS = {
 }
 
 
-def get_screenshot_html(screenshot_path):
-    if not screenshot_path or not os.path.exists(screenshot_path):
-        return ""
-
-    try:
-        import base64
-        with open(screenshot_path, "rb") as img_file:
-            img_data = base64.b64encode(img_file.read()).decode('utf-8')
-
-        mime_type = "image/jpeg" if screenshot_path.lower().endswith(('.jpg', '.jpeg')) else "image/png"
-        file_size = os.path.getsize(screenshot_path) / 1024
-
-        return f'''
-            <div style="margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px;">
-                <div style="font-size: 12px; color: var(--text-sub); margin-bottom: 8px;">📸 截图 ({file_size:.1f}KB)</div>
-                <img src="data:{mime_type};base64,{img_data}" style="max-width: 100%; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" alt="签到截图"/>
-            </div>
-        '''
-    except Exception as e:
-        logger.debug(f"生成截图 HTML 时出错: {e}")
-        return ""
-
-
-def generate_html_report(results, screenshot_mode='all'):
+def generate_html_report(results):
     now_str = now_local().strftime('%Y-%m-%d %H:%M:%S')
     success_count = len([r for r in results if r['status']])
     total_count = len(results)
@@ -150,7 +126,6 @@ def generate_html_report(results, screenshot_mode='all'):
                     <span>重试: {res.get('retries', 0)}</span>
                 </div>
             </div>
-            {get_screenshot_html(res.get('screenshot')) if screenshot_mode == 'all' or (screenshot_mode == 'failed_only' and not res['status']) else ''}
         </div>
         """
 
@@ -263,151 +238,6 @@ def generate_summary_report(results, fmt='html'):
         lines.append('Powered by Rainyun-Qiandao')
         return '\n'.join(lines)
 
-
-def save_screenshot(driver, account_id, status="success", error_msg=""):
-    try:
-        screenshot_dir = os.path.abspath(os.path.join("temp", "screenshots"))
-        os.makedirs(screenshot_dir, exist_ok=True)
-
-        timestamp = now_local().strftime("%Y%m%d_%H%M%S")
-        masked_account = f"{account_id[:3]}xxx{account_id[-3:] if len(account_id) > 6 else account_id}"
-
-        temp_filepath = os.path.join(screenshot_dir, f"temp_{timestamp}.png")
-        if not driver.save_screenshot(temp_filepath):
-            logger.error(f"无法保存截图到: {temp_filepath}")
-            return None
-
-        if not os.path.exists(temp_filepath):
-            logger.error(f"截图文件未创建: {temp_filepath}")
-            return None
-
-        compressed_filename = f"{status}_{masked_account}_{timestamp}.jpg"
-        compressed_filepath = os.path.join(screenshot_dir, compressed_filename)
-
-        original_size = os.path.getsize(temp_filepath)
-        compressed_size = compress_screenshot(temp_filepath, compressed_filepath)
-
-        try:
-            os.remove(temp_filepath)
-        except:
-            pass
-
-        if compressed_size:
-            compression_ratio = (1 - compressed_size / original_size) * 100
-            status_text = "成功" if status == "success" else "失败"
-            logger.info(f"已保存{status_text}截图: {compressed_filepath} (压缩率: {compression_ratio:.1f}%, {original_size/1024:.1f}KB -> {compressed_size/1024:.1f}KB)")
-
-            cleanup_old_screenshots(screenshot_dir, days=7)
-
-            return compressed_filepath
-        else:
-            logger.warning("截图压缩失败，使用原始文件")
-            return temp_filepath
-
-    except Exception as e:
-        logger.error(f"保存截图时出错: {e}")
-        return None
-
-
-def compress_screenshot(input_path, output_path, max_width=1920, quality=85):
-    result = compress_with_pillow(input_path, output_path, max_width, quality)
-    if not result:
-        return None
-
-    tinypng_key = os.getenv("TINYPNG_API_KEY", "").strip()
-    if tinypng_key:
-        tinypng_result = compress_with_tinypng(output_path, output_path, tinypng_key)
-        return tinypng_result or result
-
-    return result
-
-
-def compress_with_tinypng(input_path, output_path, api_key):
-    import requests
-    import base64
-
-    try:
-        if os.path.getsize(input_path) > 5 * 1024 * 1024:
-            logger.warning("图片超过 TinyPNG 5MB 限制")
-            return None
-
-        with open(input_path, "rb") as f:
-            image_data = f.read()
-
-        auth = base64.b64encode(f"api:{api_key}".encode()).decode()
-        resp = requests.post(
-            "https://api.tinify.com/shrink",
-            headers={"Authorization": f"Basic {auth}"},
-            data=image_data,
-            timeout=30
-        )
-
-        if resp.status_code != 201:
-            error_map = {401: "API Key 无效", 429: "本月额度已用完"}
-            logger.warning(f"TinyPNG: {error_map.get(resp.status_code, resp.status_code)}")
-            return None
-
-        compressed_url = resp.json().get("output", {}).get("url")
-        if not compressed_url:
-            return None
-
-        img_resp = requests.get(compressed_url, timeout=30)
-        if img_resp.status_code != 200:
-            return None
-
-        with open(output_path, "wb") as f:
-            f.write(img_resp.content)
-
-        used = resp.headers.get("Compression-Count", "?")
-        logger.info(f"TinyPNG 压缩成功 (已用: {used}/500)")
-        return os.path.getsize(output_path)
-
-    except Exception as e:
-        logger.debug(f"TinyPNG 出错: {e}")
-        return None
-
-
-def compress_with_pillow(input_path, output_path, max_width=1920, quality=85):
-    try:
-        from PIL import Image
-
-        with Image.open(input_path) as img:
-            if img.mode in ('RGBA', 'P'):
-                img = img.convert('RGB')
-
-            w, h = img.size
-            if w > max_width:
-                img = img.resize((max_width, int(h * max_width / w)), Image.Resampling.LANCZOS)
-
-            img.save(output_path, 'JPEG', quality=quality, optimize=True)
-
-        return os.path.getsize(output_path)
-    except Exception as e:
-        logger.debug(f"Pillow 压缩出错: {e}")
-        return None
-
-
-def cleanup_old_screenshots(screenshot_dir, days=7):
-    try:
-        now = time.time()
-        cutoff = now - (days * 86400)
-
-        for filename in os.listdir(screenshot_dir):
-            file_path = os.path.join(screenshot_dir, filename)
-            if os.path.isfile(file_path) and (filename.endswith('.png') or filename.endswith('.jpg')):
-                if filename.startswith('success_') or filename.startswith('failure_'):
-                    file_time = os.path.getmtime(file_path)
-                    if file_time < cutoff:
-                        os.remove(file_path)
-                        logger.debug(f"已删除过期截图: {filename}")
-
-    except Exception as e:
-        logger.debug(f"清理旧截图时出错: {e}")
-
-
-# ─────────────────────────────────────────────────────────────
-# 每日签到记录持久化
-# ─────────────────────────────────────────────────────────────
 
 def save_daily_record(results):
     """
